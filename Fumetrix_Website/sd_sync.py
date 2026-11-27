@@ -49,6 +49,6 @@ def sync_sd(bridge, status, now, received_at):
     if slot < count and now >= bridge.next_sd_request:
         bridge.next_sd_request = now + 1
         try:
-            bridge.transport('/sd-read?slot=' + str(slot), 'POST')
+            bridge.background_transport('/sd-read?slot=' + str(slot), 'POST')
         except (OSError, ValueError):
             pass

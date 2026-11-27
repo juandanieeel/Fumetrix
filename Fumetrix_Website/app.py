@@ -1,6 +1,7 @@
 """Fumetrix dashboard, local storage, authenticated controls and ESP bridge."""
 import json
-from bridge import Bridge
+from bridge import Bridge, parse_status
+from remote_esp import RemoteEsp, install_exchange
 from d1_store import Unavailable, initialize as initialize_d1, load_store
 from thresholds import FIELDS, decode, encode, load_limits, validate
 from accounts import install
@@ -63,12 +64,38 @@ def create_app(database=None, bridge_config=None, start_bridge=False, cloud=None
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS unique_sd_sample ON readings(sd_card, sd_slot)')
             db.execute('''CREATE TABLE IF NOT EXISTS sd_cleared (
                 sd_card INTEGER PRIMARY KEY, next_slot INTEGER NOT NULL)''')
-    bridge = Bridge(bridge_config['esp_ip'], connect, cloud=cloud is not None) if bridge_config else None
+    remote_token = (bridge_config or {}).get('remote_esp_token')
+    remote = RemoteEsp(remote_token, parse_status) if remote_token else None
+    bridge = None
+    if remote:
+        bridge = Bridge(None, connect, transport=remote.request, cloud=cloud is not None,
+                        remote=True, latest_remote_status=remote.latest_status,
+                        background_transport=remote.request_background)
+        install_exchange(app, remote)
+    elif bridge_config and bridge_config.get('esp_ip'):
+        bridge = Bridge(bridge_config['esp_ip'], connect, cloud=cloud is not None)
     app.extensions['bridge'] = bridge
     app.config['MAX_CONTENT_LENGTH'] = 2048
     if bridge and start_bridge:
         bridge.start()
     install(app, connect, db_path.parent, cloud=cloud is not None)
+
+    if remote:
+        device_request_lock = Lock()
+
+        @app.before_request
+        def limit_remote_controls():
+            if request.endpoint not in ('command', 'sensor_check', 'reset_sd', 'reset_esp_wifi'):
+                return
+            # Keep request workers available for the ESP poll that completes the command.
+            if not device_request_lock.acquire(blocking=False):
+                return jsonify(error='A device request is already in progress.'), 409
+            g.remote_control_lock = True
+
+        @app.teardown_request
+        def release_remote_control(_error):
+            if g.pop('remote_control_lock', False):
+                device_request_lock.release()
 
     @app.errorhandler(Unavailable)
     def database_unavailable(_):
@@ -232,6 +259,20 @@ def create_app(database=None, bridge_config=None, start_bridge=False, cloud=None
         except ValueError as error:
             return jsonify(error=str(error)), 400
 
+    @app.post('/api/esp/wifi/setup')
+    def reset_esp_wifi():
+        if g.user['role'] != 'admin':
+            return jsonify(error='Only an administrator can open ESP Wi-Fi setup.'), 403
+        if not bridge:
+            return jsonify(error='Device bridge is not configured.'), 503
+        try:
+            bridge.open_wifi_setup()
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
+        except OSError:
+            return jsonify(error='The ESP did not confirm. Check your Wi-Fi list for Fumetrix-Wake.'), 502
+        return jsonify(message='Fumetrix-Wake is ready. Join it, then open the setup page.')
+
     @app.post('/api/sd/reset')
     def reset_sd():
         if g.user['role'] != 'admin':
@@ -322,7 +363,8 @@ def create_app(database=None, bridge_config=None, start_bridge=False, cloud=None
         before = bridge.snapshot()
         if not before['connected'] or before.get('mode') != 'MAINTENANCE' or before.get('command_pending'):
             return jsonify(error='Select MAINTENANCE and wait for confirmation first.'), 409
-        bridge.update() # Request the ESP's latest valid measurements; do not restart gas conditioning.
+        if not remote:
+            bridge.update() # Local bridges can request status directly from the ESP.
         result = bridge.snapshot()
         if not result['connected'] or result.get('mode') != 'MAINTENANCE':
             return jsonify(error='Device unavailable or maintenance mode ended. Try again.'), 409
@@ -342,7 +384,8 @@ def create_app(database=None, bridge_config=None, start_bridge=False, cloud=None
             return jsonify(error='Unsupported device command.'), 400
         try:
             bridge.command(action,payload.get('value'))
-            return jsonify(message='Request sent. Waiting for Arduino acknowledgement.', device=bridge.snapshot()), 202
+            device = bridge.snapshot()
+            return jsonify(message=device['command_message'], device=device), 202
         except ValueError as error:
             return jsonify(error=str(error)), 409
         except Exception:
@@ -357,6 +400,7 @@ if __name__ == '__main__':
     config_path=ROOT/'data'/'bridge-config.json'
     config=json.loads(config_path.read_text()) if config_path.exists() else None
     if not config: print('Run configure.py to enable the ESP bridge.',flush=True)
+    elif config.get('remote_esp_token'): print('Waiting for the ESP to connect over HTTPS.',flush=True)
     store = load_store(ROOT/'data')
     from setup_admin import ensure_admin
     try:

@@ -4,6 +4,12 @@
 #include "src/network/WifiSetup.h"
 #include <math.h>
 #include "SdResetKey.h"
+#include "src/remote/DeviceRequest.h"
+#if __has_include("RemoteEspSettings.h")
+#include "RemoteEspSettings.h"
+#include "src/remote/RemoteEspLink.h"
+RemoteEspLink internetLink;
+#endif
 
 String reportedLimits;
 String sdInfo;
@@ -54,18 +60,6 @@ float temperature = 0, humidity = 0;
 unsigned long lastSample = 0;
 String sensorNotice = "Waiting for SHT40 reading.";
 
-const char PAGE[] PROGMEM = R"HTML(
-<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Fumetrix SHT40 sleep test</title><style>body{font:18px Arial;max-width:600px;margin:40px auto;padding:20px}button{font-size:22px;padding:16px;margin:8px}pre{white-space:pre-wrap}</style></head>
-<body><p><a href="/wifi">Wi-Fi setup (AP / STA)</a></p><h2>Fumetrix SHT40 sleep / wake test</h2><button onclick="send('sleep')">Sleep Arduino</button>
-<button onclick="send('wake')">Wake Arduino</button><button onclick="send('fan/on')">Fan ON</button><button onclick="send('fan/off')">Fan OFF</button><button onclick="send('mode?value=MAINTENANCE')">MAINTENANCE</button><button onclick="send('mode?value=AUTO')">AUTO</button><pre id="result">Connecting...</pre>
-<script>
-let busy=false;
-async function refresh(){if(busy)return;try{document.getElementById('result').textContent=await(await fetch('/status',{cache:'no-store'})).text();}catch(e){document.getElementById('result').textContent='ESP connection lost';}}
-async function send(action){if(busy)return;busy=true;try{document.getElementById('result').textContent=await(await fetch('/'+action,{method:'POST'})).text();}catch(e){document.getElementById('result').textContent='Request failed';}busy=false;}
-setInterval(refresh,1000);refresh();
-</script></body></html>)HTML";
-
 void wakeArduino() {
   digitalWrite(WAKE_PIN, LOW); // Source LOW -> drain/D2 LOW. Blue LED ON.
   delay(WAKE_PULSE_MS);        // Requested 1 ms. Too short to see clearly.
@@ -80,28 +74,28 @@ const char* stateName() {
     default: return "UNKNOWN (no confirmed Arduino state)";
   }
 }
-void requestFan(bool on) {
+void requestFan(DeviceRequest& request, bool on) {
   if(!maintenanceReady() || fanPending) {
-    server.send(409,"text/plain","Arduino must be awake and no fan command pending."); return;
+    request.send(409,"text/plain","Arduino must be awake and no fan command pending."); return;
   }
   fanTarget=on;fanPending=true;fanSentAt=millis();fanState="PENDING";
   Serial.println(on ? "FAN_ON" : "FAN_OFF");
-  server.send(202,"text/plain","Fan request sent. Waiting for Arduino.");
+  request.send(202,"text/plain","Fan request sent. Waiting for Arduino.");
 }
-void requestFanSpeed() {
+void requestFanSpeed(DeviceRequest& request) {
   if (!maintenanceReady() || fanPending || speedDuty < 0 || millis() - speedReplyAt >= 6000UL) {
-    server.send(409, "text/plain", "Fan speed control is unavailable."); return;
+    request.send(409, "text/plain", "Fan speed control is unavailable."); return;
   }
-  const String setting = server.arg("value");
+  const String setting = request.arg("value");
   char* end;
   const char* value = setting.c_str();
   const long duty = strtol(value, &end, 10);
   if (end == value || *end != '\0' || duty < 20 || duty > 100) {
-    server.send(400, "text/plain", "Use a duty from 20 to 100."); return;
+    request.send(400, "text/plain", "Use a duty from 20 to 100."); return;
   }
   Serial.print("SPEED,");
   Serial.println(setting);
-  server.send(202, "text/plain", "Waiting for the Arduino speed setting.");
+  request.send(202, "text/plain", "Waiting for the Arduino speed setting.");
 }
 
 
@@ -114,176 +108,234 @@ void sendOledGas() {
   gasIndices.sendToOled(Serial);
 }
 
+#if __has_include("RemoteEspSettings.h")
+struct DeviceRoute {
+  const char* path;
+  DeviceHandler handler;
+};
+DeviceRoute commandRoutes[13];
+size_t commandRouteCount = 0;
+
+int runInternetCommand(const String& target, const String& key) {
+  const int separator = target.indexOf('?');
+  const String path = separator < 0 ? target : target.substring(0, separator);
+  const String query = separator < 0 ? String() : target.substring(separator + 1);
+  for (size_t i = 0; i < commandRouteCount; ++i) {
+    if (path != commandRoutes[i].path) continue;
+    DeviceRequest request(query, key);
+    commandRoutes[i].handler(request);
+    return request.result;
+  }
+  return 404;
+}
+#endif
+
+void registerAction(const char* path, DeviceHandler handler) {
+  server.on(path, HTTP_POST, [handler](){
+    DeviceRequest request(server);
+    handler(request);
+  });
+#if __has_include("RemoteEspSettings.h")
+  if (commandRouteCount < sizeof(commandRoutes) / sizeof(commandRoutes[0])) {
+    commandRoutes[commandRouteCount++] = {path, handler};
+  }
+#endif
+}
+
+String statusReport() {
+  String out = String("Arduino: ") + stateName() + "\nLast reported D2: " + wakeLevel + "\n" + notice;
+  out += "\nMode: " + (state == State::SLEEPING ? String("SLEEP") :
+    (state == State::AWAKE && millis()-modeReplyAt < 6000UL ? operatingMode : String("UNKNOWN")));
+  out += "\nOLED: " + (state == State::SLEEPING ? String("OFF") :
+    (state == State::AWAKE && millis()-oledReplyAt < 6000UL ? oledState : String("UNKNOWN")));
+  if (state == State::AWAKE && reportedLimits.length() && millis() - limitsReplyAt < 6000UL) {
+    out += "\nOLED limits: " + reportedLimits;
+  }
+  if (state == State::AWAKE && buzzerReady && millis() - buzzerReadyAt < 6000UL) {
+    out += "\nBuzzer: READY";
+    if (buzzerAck.length()) out += "\nBuzzer ACK: " + buzzerAck;
+  }
+  if (state == State::AWAKE && sdInfo.length()) {
+    if (strlen(SD_RESET_KEY) == 64) out += "\nSD reset: supported";
+    out += "\nSD log: " + sdInfo;
+    if (sdRow.length()) out += "\nSD row: " + sdRow;
+  }
+  bool fresh = sensorValid && state == State::AWAKE && millis()-lastSample < 6000UL;
+  if (state == State::AWAKE && autoFanOverride.length() && millis()-autoFanReplyAt < 6000UL) {
+    out += "\nFan override: " + autoFanOverride;
+  }
+  out += "\nSHT40: ";
+  out += state == State::SLEEPING ? "OFF" : state != State::AWAKE ? "WAITING" :
+         fresh ? "READY" : sensorValid ? "STALE" : shtStatus;
+  if(fresh) {
+    out += "\n\nTemperature: " + String(temperature,2) + " C";
+    out += "\nHumidity: " + String(humidity,2) + " %";
+    out += "\nReading age: " + String((millis()-lastSample)/1000UL) + " s";
+  } else {
+    out += "\n\nTemperature: --\nHumidity: --\n";
+    out += state == State::SLEEPING ? "Sensor power is OFF." : sensorNotice;
+  }
+  out += "\nFan relay: " + ((state==State::AWAKE && millis()-fanReplyAt<6000UL) || state==State::SLEEPING ? fanState : String("UNKNOWN"));
+  if (state == State::AWAKE && speedDuty >= 0 && millis() - speedReplyAt < 6000UL) {
+    out += "\nFan speed: WEB," + String(speedDuty);
+  }
+  if (state == State::AWAKE && fanState == "ON" && fanRpm >= 0 &&
+      millis() - rpmReplyAt < 3500UL) {
+    out += "\nFan RPM: " + String(fanRpm);
+  }
+  out += F("\nWi-Fi setup: supported");
+  gasIndices.appendStatus(out, state == State::AWAKE, state == State::SLEEPING);
+  particles.appendStatus(out, state == State::AWAKE, state == State::SLEEPING);
+  return out;
+}
+
 void setup() {
   digitalWrite(WAKE_PIN, HIGH);
   pinMode(WAKE_PIN, OUTPUT);
+#if __has_include("RemoteEspSettings.h")
+  Serial.setRxBufferSize(1024);
+#endif
   Serial.begin(9600);
   gasIndices.reset("WAITING");
   wifiSetup.begin(apName, apPassword);
-  server.on("/", HTTP_GET, [](){server.send_P(200,"text/html",PAGE);});
-  server.on("/limits", HTTP_POST, [](){
+  server.on("/", HTTP_GET, [](){server.send_P(200, PSTR("text/html"), FUMETRIX_CONTROLS_PAGE);});
+  registerAction("/limits", [](DeviceRequest& request){
     if (state != State::AWAKE) {
-      server.send(409, "text/plain", "Arduino is not awake.");
+      request.send(409, "text/plain", "Arduino is not awake.");
       return;
     }
-    String packet = server.arg("values");
+    String packet = request.arg("values");
     FumetrixLimits limits;
     if (packet.length() > 40 || !limits.parse(packet.c_str())) {
-      server.send(400, "text/plain", "Invalid thresholds.");
+      request.send(400, "text/plain", "Invalid thresholds.");
       return;
     }
     Serial.print("LIMITS,");
     Serial.println(packet);
-    server.send(202, "text/plain", "Waiting for Arduino threshold confirmation.");
+    request.send(202, "text/plain", "Waiting for Arduino threshold confirmation.");
   });
-  server.on("/buzzer", HTTP_POST, [](){
-    const String value = server.arg("value");
-    if (!validSound(value)) { server.send(400, "text/plain", "Invalid buzzer selection."); return; }
+  registerAction("/buzzer", [](DeviceRequest& request){
+    const String value = request.arg("value");
+    if (!validSound(value)) { request.send(400, "text/plain", "Invalid buzzer selection."); return; }
     if (state != State::AWAKE || !buzzerReady || millis() - buzzerReadyAt >= 6000UL ||
         (value == "test" && !maintenanceReady())) {
-      server.send(409, "text/plain", "Buzzer unavailable in the current state.");
+      request.send(409, "text/plain", "Buzzer unavailable in the current state.");
       return;
     }
     buzzerAck = "";
     Serial.print("BUZZER,");
     Serial.println(value);
-    server.send(202, "text/plain", "Waiting for Arduino buzzer acknowledgement.");
+    request.send(202, "text/plain", "Waiting for Arduino buzzer acknowledgement.");
   });
   server.collectHeaders("X-Fumetrix-SD-Key");
-  server.on("/sd-reset", HTTP_POST, [](){
-    if (server.header("X-Fumetrix-SD-Key") != SD_RESET_KEY) {
-      server.send(403, "text/plain", "SD reset authentication failed."); return;
+  registerAction("/sd-reset", [](DeviceRequest& request){
+    if (strlen(SD_RESET_KEY) != 64 || request.header("X-Fumetrix-SD-Key") != SD_RESET_KEY) {
+      request.send(403, "text/plain", "SD reset authentication failed."); return;
     }
-    const String expected = server.arg("expected");
-    const String replacement = server.arg("replacement");
+    const String expected = request.arg("expected");
+    const String replacement = request.arg("replacement");
     if (state != State::AWAKE || !sdInfo.length() || sdInfo == "ERROR" ||
         !expected.length() || expected != sdInfo) {
-      server.send(409, "text/plain", "SD log changed or is unavailable."); return;
+      request.send(409, "text/plain", "SD log changed or is unavailable."); return;
     }
     if (!replacement.length() || replacement.length() > 10 ||
         strspn(replacement.c_str(), "0123456789") != replacement.length()) {
-      server.send(400, "text/plain", "Invalid new log ID."); return;
+      request.send(400, "text/plain", "Invalid new log ID."); return;
     }
     Serial.print(F("SDRESET,"));
     Serial.print(expected);
     Serial.print(',');
     Serial.println(replacement);
-    server.send(202, "text/plain", "SD reset requested.");
+    request.send(202, "text/plain", "SD reset requested.");
   });
-  server.on("/sd-read", HTTP_POST, [](){
-    const String index = server.arg("slot");
+  registerAction("/sd-read", [](DeviceRequest& request){
+    const String index = request.arg("slot");
     if (state != State::AWAKE || !sdInfo.length() || sdInfo == "ERROR") {
-      server.send(409, "text/plain", "SD unavailable."); return;
+      request.send(409, "text/plain", "SD unavailable."); return;
     }
     if (!index.length() || index.length() > 4 ||
         strspn(index.c_str(), "0123456789") != index.length() ||
         index.toInt() >= 4096) {
-      server.send(400, "text/plain", "Invalid slot."); return;
+      request.send(400, "text/plain", "Invalid slot."); return;
     }
     Serial.print(F("SDGET,"));
     Serial.println(index);
-    server.send(202, "text/plain", "SD record requested.");
+    request.send(202, "text/plain", "SD record requested.");
   });
   server.on("/status", HTTP_GET, [](){
-    String out = String("Arduino: ") + stateName() + "\nLast reported D2: " + wakeLevel + "\n" + notice;
-    out += "\nMode: " + (state == State::SLEEPING ? String("SLEEP") :
-      (state == State::AWAKE && millis()-modeReplyAt < 6000UL ? operatingMode : String("UNKNOWN")));
-    out += "\nOLED: " + (state == State::SLEEPING ? String("OFF") :
-      (state == State::AWAKE && millis()-oledReplyAt < 6000UL ? oledState : String("UNKNOWN")));
-    if (state == State::AWAKE && reportedLimits.length() && millis() - limitsReplyAt < 6000UL) {
-      out += "\nOLED limits: " + reportedLimits;
-    }
-    if (state == State::AWAKE && buzzerReady && millis() - buzzerReadyAt < 6000UL) {
-      out += "\nBuzzer: READY";
-      if (buzzerAck.length()) out += "\nBuzzer ACK: " + buzzerAck;
-    }
-    if (state == State::AWAKE && sdInfo.length()) {
-      out += "\nSD reset: supported";
-      out += "\nSD log: " + sdInfo;
-      if (sdRow.length()) out += "\nSD row: " + sdRow;
-    }
-    bool fresh = sensorValid && state == State::AWAKE && millis()-lastSample < 6000UL;
-    if (state == State::AWAKE && autoFanOverride.length() && millis()-autoFanReplyAt < 6000UL) {
-      out += "\nFan override: " + autoFanOverride;
-    }
-    out += "\nSHT40: ";
-    out += state == State::SLEEPING ? "OFF" : state != State::AWAKE ? "WAITING" :
-           fresh ? "READY" : sensorValid ? "STALE" : shtStatus;
-    if(fresh) {
-      out += "\n\nTemperature: " + String(temperature,2) + " C";
-      out += "\nHumidity: " + String(humidity,2) + " %";
-      out += "\nReading age: " + String((millis()-lastSample)/1000UL) + " s";
-    } else {
-      out += "\n\nTemperature: --\nHumidity: --\n";
-      out += state == State::SLEEPING ? "Sensor power is OFF." : sensorNotice;
-    }
-    out += "\nFan relay: " + ((state==State::AWAKE && millis()-fanReplyAt<6000UL) || state==State::SLEEPING ? fanState : String("UNKNOWN"));
-    if (state == State::AWAKE && speedDuty >= 0 && millis() - speedReplyAt < 6000UL) {
-      out += "\nFan speed: WEB," + String(speedDuty);
-    }
-    if (state == State::AWAKE && fanState == "ON" && fanRpm >= 0 &&
-        millis() - rpmReplyAt < 3500UL) {
-      out += "\nFan RPM: " + String(fanRpm);
-    }
-    gasIndices.appendStatus(out, state == State::AWAKE, state == State::SLEEPING);
-    particles.appendStatus(out, state == State::AWAKE, state == State::SLEEPING);
+    String out = statusReport();
+#if __has_include("RemoteEspSettings.h")
+    internetLink.appendStatus(out);
+#endif
     server.sendHeader("Cache-Control","no-store");
     server.send(200,"text/plain",out);
   });
-  server.on("/sleep", HTTP_POST, [](){
-    if (state != State::AWAKE || fanPending) {server.send(409,"text/plain","Arduino must first be confirmed awake.");return;}
+  registerAction("/sleep", [](DeviceRequest& request){
+    if (state != State::AWAKE || fanPending) {request.send(409,"text/plain","Arduino must first be confirmed awake.");return;}
     state=State::SLEEP_PENDING;sentAt=millis();
     notice="UART SLEEP sent. Waiting for Arduino.";
-    Serial.println(server.arg("shutdown") == "1" ? "SHUTDOWN" : "SLEEP");
-    server.send(202,"text/plain",notice);
+    Serial.println(request.arg("shutdown") == "1" ? "SHUTDOWN" : "SLEEP");
+    request.send(202,"text/plain",notice);
   });
-  server.on("/wake", HTTP_POST, [](){
-    if (fanPending || state==State::SLEEP_PENDING || state==State::WAKING) {server.send(409,"text/plain","Wait for the current command to finish.");return;}
+  registerAction("/wake", [](DeviceRequest& request){
+    if (fanPending || state==State::SLEEP_PENDING || state==State::WAKING) {request.send(409,"text/plain","Wait for the current command to finish.");return;}
     state=State::WAKING;sentAt=millis();
     wakeArduino();Serial.println("STATUS");
     notice="LOW wake pulse sent. Waiting for Arduino acknowledgement.";
-    server.send(202,"text/plain",notice);
+    request.send(202,"text/plain",notice);
   });
-  server.on("/mode", HTTP_POST, [](){
-    String value = server.arg("value");
-    if (value != "AUTO" && value != "MAINTENANCE") { server.send(400,"text/plain","Invalid mode."); return; }
-    if (state != State::AWAKE || fanPending) { server.send(409,"text/plain","Wake the Arduino first."); return; }
+  registerAction("/mode", [](DeviceRequest& request){
+    String value = request.arg("value");
+    if (value != "AUTO" && value != "MAINTENANCE") { request.send(400,"text/plain","Invalid mode."); return; }
+    if (state != State::AWAKE || fanPending) { request.send(409,"text/plain","Wake the Arduino first."); return; }
     operatingMode = "UNKNOWN";
     Serial.print("MODE,"); Serial.println(value);
-    server.send(202,"text/plain","Waiting for Arduino mode acknowledgement.");
+    request.send(202,"text/plain","Waiting for Arduino mode acknowledgement.");
   });
-  server.on("/oled", HTTP_POST, [](){
-    String value = server.arg("value");
-    if (value != "ON" && value != "OFF") { server.send(400,"text/plain","Invalid display state."); return; }
-    if (!maintenanceReady()) { server.send(409,"text/plain","Select MAINTENANCE first."); return; }
+  registerAction("/oled", [](DeviceRequest& request){
+    String value = request.arg("value");
+    if (value != "ON" && value != "OFF") { request.send(400,"text/plain","Invalid display state."); return; }
+    if (!maintenanceReady()) { request.send(409,"text/plain","Select MAINTENANCE first."); return; }
     oledState = "UNKNOWN";
     Serial.print("OLED,"); Serial.println(value);
-    server.send(202,"text/plain","Waiting for OLED acknowledgement.");
+    request.send(202,"text/plain","Waiting for OLED acknowledgement.");
   });
-  server.on("/fan/override", HTTP_POST, [](){
+  registerAction("/fan/override", [](DeviceRequest& request){
     if (state != State::AWAKE || operatingMode != "AUTO" || millis()-modeReplyAt >= 6000UL ||
         fanPending || !autoFanOverride.length() || millis()-autoFanReplyAt >= 6000UL) {
-      server.send(409, "text/plain", "Wait for AUTO and fan status."); return;
+      request.send(409, "text/plain", "Wait for AUTO and fan status."); return;
     }
     if (autoFanOverride == "MANUAL") {
-      server.send(409, "text/plain", "The A0 knob controls the fan in Manual."); return;
+      request.send(409, "text/plain", "The A0 knob controls the fan in Manual."); return;
     }
-    const String value = server.arg("value");
+    const String value = request.arg("value");
     if (value != "ON" && value != "OFF" && value != "AUTO") {
-      server.send(400, "text/plain", "Invalid fan override."); return;
+      request.send(400, "text/plain", "Invalid fan override."); return;
     }
     autoFanOverride = ""; // Publish only after the Arduino reports the setting again.
     Serial.print(F("AUTOFAN,"));
     Serial.println(value);
-    server.send(202, "text/plain", "Waiting for Arduino fan confirmation.");
+    request.send(202, "text/plain", "Waiting for Arduino fan confirmation.");
   });
-  server.on("/fan/speed", HTTP_POST, requestFanSpeed);
-  server.on("/fan/on", HTTP_POST, [](){requestFan(true);});
-  server.on("/fan/off", HTTP_POST, [](){requestFan(false);});
+  registerAction("/fan/speed", requestFanSpeed);
+  registerAction("/fan/on", [](DeviceRequest& request){requestFan(request, true);});
+  registerAction("/fan/off", [](DeviceRequest& request){requestFan(request, false);});
+  registerAction("/wifi/open-setup", [](DeviceRequest& request){
+    if (request.isLocal() && !wifiSetup.validSetupToken(request.arg("token"))) {
+      request.send(403, "text/plain", "Wi-Fi setup token required.");
+      return;
+    }
+    if (!wifiSetup.openSetupHotspot()) {
+      request.send(409, "text/plain", "Could not open the Wi-Fi setup hotspot.");
+      return;
+    }
+    request.send(202, "text/plain", "Fumetrix-Wake is available.");
+  });
   server.begin();
 }
 void loop() {
-  if(receiver.poll(Serial)) {
+  // Drain a burst of Arduino replies without postponing the HTTPS exchange.
+  for (uint8_t lines = 0; lines < 16 && receiver.poll(Serial); ++lines) {
     const char* line=receiver.line();
     if (!strncmp(line, "SD,", 3)) {
       const int separator = sdInfo.indexOf(',');
@@ -406,5 +458,9 @@ void loop() {
     Serial.println(wifiSetup.oledMode());
   }
   server.handleClient();
+#if __has_include("RemoteEspSettings.h")
+  internetLink.tick(FUMETRIX_REMOTE_URL, FUMETRIX_REMOTE_TOKEN, statusReport, runInternetCommand,
+                    wifiSetup.remoteReady());
+#endif
   yield();
 }

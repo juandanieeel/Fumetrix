@@ -1,0 +1,5 @@
+#pragma once
+
+// Copy to RemoteEspSettings.h and enter your own URL and matching token.
+static const char FUMETRIX_REMOTE_URL[] = "https://example.com/api/device/exchange";
+static const char FUMETRIX_REMOTE_TOKEN[] = "SET_YOUR_MATCHING_TOKEN";

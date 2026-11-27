@@ -39,7 +39,12 @@ $('modalBackdrop').addEventListener('click',e=>{if(e.target===$('modalBackdrop')
 document.addEventListener('keydown',e=>{
   if(!$('modalBackdrop').classList.contains('open')) return;
   if(e.key==='Escape') closeModal();
-  if(e.key==='Tab'){e.preventDefault();$('modalClose').focus();} // Only interactive element in this informational dialog.
+  if(e.key==='Tab'){
+    const controls=$('modalBackdrop').querySelectorAll('button:not(:disabled), a[href]');
+    const first=controls[0], last=controls[controls.length-1];
+    if(e.shiftKey && document.activeElement===first){e.preventDefault();last.focus();}
+    else if(!e.shiftKey && document.activeElement===last){e.preventDefault();first.focus();}
+  }
 });
 
 function query(){return new URLSearchParams({kind:$('kind').value,start:$('start').value,end:$('end').value});}
@@ -288,6 +293,31 @@ function renderRecommendations(data, state) {
   list.hidden = !alerts.length;
 }
 
+const resetEspWifi=$('resetEspWifi');
+let openingEspWifi=false;
+function renderEspWifi(data){
+  if(!resetEspWifi)return;
+  resetEspWifi.disabled=openingEspWifi||!data?.connected||!!data.link_delayed||!!data.command_pending||sending;
+}
+resetEspWifi?.addEventListener('click',async()=>{
+  openingEspWifi=true;
+  renderEspWifi(lastDevice);
+  const status=$('resetEspWifiStatus');
+  status.textContent='Opening Fumetrix-Wake…';
+  try{
+    const response=await fetch('/api/esp/wifi/setup',{method:'POST',
+      headers:{'X-CSRF-Token':document.querySelector('meta[name=csrf-token]').content},
+      signal:AbortSignal.timeout(20000)});
+    const result=await response.json();
+    status.textContent=response.ok?result.message:result.error;
+  }catch{
+    status.textContent='The ESP did not confirm. Check your Wi-Fi list for Fumetrix-Wake.';
+  }finally{
+    openingEspWifi=false;
+    renderEspWifi(lastDevice);
+    scheduleStatus();
+  }
+});
 const resetSdButton=$('resetSdLog');
 let resettingSd=false;
 function updateSdResetButton(data) {
@@ -329,17 +359,19 @@ function renderDevice(data){
     sd.textContent = 'SD records: ' + count + '/4096 · ' + data.sd_pending + ' waiting to sync.';
     if (count === 4096) sd.textContent += ' Card log full. Archive it after sync and prepare a new file.';
   } else sd.textContent = 'Waiting for SD status.';
+  renderEspWifi(data);
   const online=!!data.connected, state=online?data.state:'UNKNOWN';
-  $('sessionPillText').textContent=online?'ESP connected':'Device offline';
+  const linkLabel=data.link_delayed?'Waiting for update':online?'Connected':'Offline';
+  $('sessionPillText').textContent=data.link_delayed?'Waiting for ESP update':online?'ESP connected':'Device offline';
   $('sessionDot').className='dot '+(online?'on':'off');
-  $('espState').textContent=online?'Connected':'Offline';
+  $('espState').textContent=linkLabel;
   $('arduinoState').textContent=state;
   $('deviceState').textContent=state;
   const autoMode = online && state === 'AWAKE' && data.mode === 'AUTO';
   const override = data.fan_override;
   const manual = autoMode && override === 'MANUAL';
   $('deviceTitle').textContent=online?(state==='SLEEPING'?'Sleep acknowledged':state==='AWAKE'?(data.mode==='MAINTENANCE'?'Maintenance mode':'Arduino awake'):'Checking Arduino'):'Awaiting device';
-  $('deviceMessage').textContent=online?(state==='SLEEPING'?'Sensor power-down acknowledged. Historical records remain available.':data.mode==='MAINTENANCE'?'Manual tests enabled. Automatic outputs and scheduled sensor logging are paused.':'Live sensor monitoring with automatic extraction.'):(data.message||'Cannot reach ESP. Check its power and Wi-Fi.');
+  $('deviceMessage').textContent=data.link_delayed?data.message:online?(state==='SLEEPING'?'Sensor power-down acknowledged. Historical records remain available.':data.mode==='MAINTENANCE'?'Manual tests enabled. Automatic outputs and scheduled sensor logging are paused.':'Live sensor monitoring with automatic extraction.'):(data.message||'Cannot reach ESP. Check its power and Wi-Fi.');
   if (manual) {
     $('deviceTitle').textContent = 'MANUAL MODE';
     $('deviceMessage').textContent = 'Use D4 to switch the fan and the A0 knob to set its speed.';
@@ -359,7 +391,7 @@ function renderDevice(data){
       ? sensorStatus[data[key]] || 'Waiting for data' : 'Unavailable';
   }
   renderRecommendations(data, state);
-  for(const [id,text,ok] of [['espBadge',online?'Connected':'Offline',online],['arduinoBadge',state,state==='AWAKE'||state==='SLEEPING']]){
+  for(const [id,text,ok] of [['espBadge',linkLabel,online],['arduinoBadge',state,state==='AWAKE'||state==='SLEEPING']]){
     $(id).textContent=text;$(id).className='conn-badge '+(ok?'online':'offline');
   }
   const fresh=online&&state==='AWAKE'&&Number.isFinite(data.temperature)&&Number.isFinite(data.humidity);
@@ -485,7 +517,7 @@ async function command(action,value){
   $('commandResult').textContent='Sending '+action.replace('_',' ')+' request…';
   let message, snapshot;
   try{
-    const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':document.querySelector('meta[name=csrf-token]').content},body:JSON.stringify({action,value}),signal:AbortSignal.timeout(10000)});
+    const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':document.querySelector('meta[name=csrf-token]').content},body:JSON.stringify({action,value}),signal:AbortSignal.timeout(20000)});
     const data=await response.json();
     message=response.ok?data.message:data.error;
     snapshot=data.device;

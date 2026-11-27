@@ -69,6 +69,9 @@ def install(app, connect, folder, cloud=False):
     @app.before_request
     def protect():
         g.user=None
+        # The device exchange authenticates its own bearer token.
+        if request.endpoint == 'remote_esp_exchange':
+            return
         if session.get('token'):
             with connect() as db:
                 g.user=db.execute('''SELECT u.* FROM users u JOIN auth_sessions s ON s.user_id=u.id

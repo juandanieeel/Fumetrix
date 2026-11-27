@@ -85,8 +85,13 @@ void GasIndices::receive(const char* line) {
       reset("ERROR"); return;
     }
     const unsigned long now = millis();
-    if (haveSample && fields[0] == sequence) return; // Never process a sample twice.
-    if (!haveSample || (uint16_t)(sequence + 1) != fields[0] || now - sampleAt > 2500UL) reset("WARMING");
+    if (haveSample) {
+      const uint16_t steps = static_cast<uint16_t>(fields[0] - sequence);
+      if (steps == 0 && now - sampleAt <= 30000UL) return;
+      // A short forward gap can mean UART frames were lost during HTTPS.
+      // Keep progress, and process only the actual sample we received.
+      if (steps >= 0x8000U || now - sampleAt > 30000UL) reset("WARMING");
+    }
     GasIndexAlgorithm_process(&vocAlgorithm, fields[1], &voc);
     GasIndexAlgorithm_process(&noxAlgorithm, fields[2], &nox);
     sequence = fields[0]; sampleAt = now; haveSample = true;

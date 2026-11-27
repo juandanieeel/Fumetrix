@@ -13,6 +13,8 @@ Fumetrix monitors air quality, controls an extraction fan, and records sensor re
 - Open `ProMini_Fan_Test/ProMini_Fan_Test.ino` with the Arduino AVR core for the Arduino Pro Mini ATmega328P, 5 V / 16 MHz. Install the U8g2 library for the OLED's U8x8 interface.
 - Open `ESP01_UART_Wake/ESP01_UART_Wake.ino` with the ESP8266 Arduino core. Copy `SdResetKey.h.example` to `SdResetKey.h` in the sketch folder and fill in the setup password and SD reset key before compiling for the ESP-01S. The website's optional SD reset action needs the matching key in `Fumetrix_Website/data/sd-reset-key.txt`. Keep both local files out of Git.
 
+For optional HTTPS device access, copy `ESP01_UART_Wake/RemoteEspSettings.h.example` to `RemoteEspSettings.h` in the sketch folder. Set your device exchange URL and use the same private token as `remote_esp_token` in the website’s local `data/bridge-config.json`.
+
 ## Website on Windows
 
 Run these commands in PowerShell from the repository root with Python 3.11 installed.
@@ -30,6 +32,6 @@ Enter the project D1 account ID, database ID and API token when prompted. Enter 
 
 ## Source and test history
 
-This package comes from the team's submitted Windows source snapshot. It includes the SD elapsed CSV/PDF export update, which was prepared after the first two test exports. Treat this as the final source snapshot for submission. Any claim that a specific earlier test used this exact revision needs matching source backups or deployment records for that test.
+This revision updates the review copy from `FUMETRIX CODE (6)(1).zip`, including the ESP-01S Wi-Fi setup hotspot, remote command handling, and the **Show ESP01 Wifi** dashboard control. Use the configured local project for the live demonstration.
 
 For Chapter 10, link to the GitHub repository and the commit used for the final demonstration. Record the firmware and website revision alongside the test logs.

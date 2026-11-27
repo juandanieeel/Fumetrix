@@ -3,7 +3,9 @@ from thresholds import load_limits
 from d1_store import Unavailable
 import secrets
 from sd_sync import sync_sd
+from remote_esp import REPORT_TTL
 import ipaddress
+import json
 import math
 import re
 import threading
@@ -85,6 +87,7 @@ def parse_status(text):
     result['buzzer_ack'] = buzzer[1] if buzzer else None
     sd = re.search(r'^SD log: (ERROR|[0-9]{1,10},[0-9]{1,4})$', text, re.M)
     row = re.search(r'^SD row: ([-0-9,]{1,90})$', text, re.M)
+    result['wifi_setup_supported'] = 'Wi-Fi setup: supported' in text.splitlines()
     result['sd_reset_supported'] = 'SD reset: supported' in text.splitlines()
     result['sd_log'] = sd[1] if sd else None
     result['sd_row'] = row[1] if row else None
@@ -96,11 +99,17 @@ def parse_status(text):
     return result
 
 class Bridge:
-    def __init__(self, ip, connect, transport=None, cloud=False):
-        address=ipaddress.IPv4Address(ip)
-        if not address.is_private or address.is_loopback or address.is_link_local:
-            raise ValueError('ESP IP must be a private LAN IPv4 address.')
-        self.url='http://'+str(address)
+    def __init__(self, ip, connect, transport=None, cloud=False, remote=False,
+                 latest_remote_status=None, background_transport=None):
+        if ip is not None:
+            address=ipaddress.IPv4Address(ip)
+            if not address.is_private or address.is_loopback or address.is_link_local:
+                raise ValueError('ESP IP must be a private LAN IPv4 address.')
+            self.url='http://'+str(address)
+        elif transport is None:
+            raise ValueError('An ESP address or transport is required.')
+        self.remote = remote
+        self.latest_remote_status = latest_remote_status
         self.connect=connect
         self.cloud = cloud
         self.cloud_retry_at = 0
@@ -110,9 +119,11 @@ class Bridge:
         self.next_limits_read = 0
         self.lock=threading.RLock()
         self.io_lock=threading.Lock()
+        self.control_lock=threading.Lock() if remote else self.io_lock
         self.poll_requested=threading.Event()
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         self.transport=transport or self.fetch
+        self.background_transport=background_transport or self.transport
         self.data=dict(connected=False,state='UNKNOWN',temperature=None,humidity=None,sample_age=None,message='Connecting to ESP…')
         self.seen_at=0
         self.changed_at=None
@@ -124,6 +135,7 @@ class Bridge:
         self.last_synced_sd = None
         self.pending_until=0
         self.pending_target=None
+        self.awaiting_delivery=False
         self.command_message=""
         self.sleep_id=None
         self.sleep_start=None
@@ -142,11 +154,32 @@ class Bridge:
     def snapshot(self):
         with self.lock:
             result=dict(self.data)
+            seen_at = self.seen_at
+            if self.latest_remote_status:
+                report, reported_at = self.latest_remote_status()
+                if report is not None and reported_at > seen_at:
+                    # A command or database wait can pause the bridge worker.
+                    # The ESP's HTTP check-ins still update the transport.
+                    result = parse_status(report)
+                    seen_at = reported_at
+                    result['observed_at'] = datetime.fromtimestamp(
+                        time.time() - (time.monotonic() - reported_at), timezone.utc
+                    ).isoformat()
+            age = time.monotonic() - seen_at
             result.update(last_state_change=self.changed_at,bridge_ready=True)
-            if time.monotonic()-self.seen_at>6:
-                result.update(pm1=None,pm25=None,pm10=None,pm_status='STALE')
-                result.update(mode='UNKNOWN',oled='UNKNOWN',connected=False,state='UNKNOWN',temperature=None,humidity=None,fan_relay='UNKNOWN',fan_rpm=None,fan_duty=None,voc_index=None,nox_index=None,gas_status='STALE',gas_compensation=None)
+            if age > 6:
+                result.update(pm1=None,pm25=None,pm10=None,pm_status='STALE',
+                              temperature=None,humidity=None,sample_age=None,sht_status='STALE',
+                              voc_index=None,nox_index=None,gas_status='STALE',gas_compensation=None)
+                if self.latest_remote_status and result['connected'] and age <= REPORT_TTL:
+                    result.update(link_delayed=True,
+                                  message='Waiting for the next ESP check-in. Live readings are paused.')
+                else:
+                    result.update(mode='UNKNOWN',oled='UNKNOWN',connected=False,state='UNKNOWN',
+                                  fan_relay='UNKNOWN',fan_rpm=None,fan_duty=None)
             self.expire_pending()
+            if self.latest_remote_status and age <= 6 and seen_at > self.last_command:
+                self.confirm_pending(result)
             result['command_pending']=self.pending_target is not None
             result['command_target']=self.pending_target
             result['command_message']=self.command_message
@@ -157,30 +190,45 @@ class Bridge:
         if self.pending_target and time.monotonic() >= self.pending_until:
             self.pending_target=None
             self.pending_until=0
+            self.awaiting_delivery=False
             self.command_message='Confirmation timed out. Check Arduino state before retrying.'
 
     def update(self):
         # Serialize device requests, but never hold the state lock over network I/O.
         # Browsers can still read the last snapshot while the ESP is unreachable.
         with self.io_lock:
+            observed_at = None
             try:
-                current=parse_status(self.transport('/status'))
+                if self.latest_remote_status:
+                    report, observed_at = self.latest_remote_status()
+                    current = parse_status(report) if report is not None else None
+                else:
+                    current = parse_status(self.transport('/status'))
             except Exception:
-                current=None
+                current = None
             now=time.monotonic()
             stamp=datetime.now(timezone.utc).isoformat()
+            if observed_at is not None and now - observed_at > REPORT_TTL:
+                current = None
             with self.lock:
                 self.expire_pending()
                 if current is not None:
-                    self.apply_status(current,now,stamp)
+                    if observed_at is None or observed_at > self.seen_at:
+                        self.apply_status(current,now,stamp)
+                        if observed_at is not None:
+                            self.seen_at = observed_at
+                            if now - observed_at <= 6 and observed_at > self.last_command:
+                                self.confirm_pending(current)
+                    else:
+                        # Never log or confirm from a report already processed.
+                        current = None
                 else:
                     self.apply_offline()
-                awaiting_mode = (
-                    self.pending_target in ('MODE:AUTO', 'MODE:MAINTENANCE', 'SLEEPING', 'AWAKE')
+                awaiting_control = (
+                    self.pending_target is not None
                     or self.data['state'] in ('WAKING', 'SLEEP_PENDING')
                 )
-            # Poll the ESP again promptly during a mode change, even if D1 is slow.
-            if self.cloud and awaiting_mode:
+            if self.cloud and awaiting_control:
                 return
             if not self.cloud or now >= self.cloud_retry_at:
                 try:
@@ -196,7 +244,7 @@ class Bridge:
                         if self.cached_limits and current['oled_limits'] != self.cached_limits and now >= self.next_limit_attempt:
                             self.next_limit_attempt = now + 2
                             try:
-                                self.transport('/limits?values=' + self.cached_limits, 'POST')
+                                self.background_transport('/limits?values=' + self.cached_limits, 'POST')
                             except (OSError, ValueError):
                                 pass
                 except Unavailable:
@@ -288,6 +336,13 @@ class Bridge:
                 self.command_message = 'Arduino woke and reported AUTO. No website wake was pending.'
             elif previous_mode == 'MAINTENANCE':
                 self.command_message = 'Arduino reported a change from MAINTENANCE to AUTO.'
+        if not self.latest_remote_status:
+            self.confirm_pending(current)
+
+    def confirm_pending(self, current):
+        # Called with the state lock held. Previous reports cannot confirm delivery.
+        if self.awaiting_delivery or self.pending_target is None:
+            return
         if (self.pending_target and self.pending_target.startswith('MODE:')
                 and current.get('mode') == self.pending_target[5:]
                 and current.get('fan_override') != 'MANUAL'):
@@ -342,56 +397,80 @@ class Bridge:
                        message='ESP unreachable or invalid response. Check power, Wi-Fi and configured IP.')
 
     def reset_sd_log(self, key):
-        # Serialize with journal imports and other device commands.
-        with self.io_lock:
+        # A destructive journal operation still serializes with imports and controls.
+        with self.control_lock:
+            if not self.remote:
+                return self._reset_sd_log(key)
+            with self.io_lock:
+                return self._reset_sd_log(key)
+
+    def _reset_sd_log(self, key):
+        with self.lock:
             if self.snapshot()['command_pending']:
                 raise ValueError('Wait for the previous command to finish.')
-            status = parse_status(self.transport('/status'))
-            if status['state'] != 'AWAKE' or not status.get('sd_reset_supported'):
-                raise ValueError('Wake the device and install the ESP SD reset update.')
-            expected = status.get('sd_log')
-            if expected in (None, 'ERROR'):
-                raise ValueError('The SD log is unavailable.')
-            card, total = map(int, expected.split(','))
-            if not 0 < card <= 0xFFFFFFFF or not 0 < total <= 4096:
-                raise ValueError('The SD log has no records to reset.')
-            with self.connect() as db:
-                db.execute('BEGIN')
-                cleared = db.execute('SELECT next_slot FROM sd_cleared WHERE sd_card = ?', (card,)).fetchone()
-                first = min(total, cleared[0]) if cleared else 0
-                synced = db.execute(
-                    'SELECT COUNT(*) FROM readings WHERE sd_card = ? AND sd_slot >= ? AND sd_slot < ?',
-                    (card, first, total),
-                ).fetchone()[0]
-                if synced != total - first:
-                    raise ValueError('Wait for every SD reading to sync before resetting the log.')
-                replacement = card
-                while replacement == card or db.execute(
-                    'SELECT 1 FROM readings WHERE sd_card = ? UNION ALL '
-                    'SELECT 1 FROM sd_cleared WHERE sd_card = ? LIMIT 1',
-                    (replacement, replacement),
-                ).fetchone():
-                    replacement = secrets.randbelow(0xFFFFFFFF) + 1
+        status = parse_status(self.transport('/status'))
+        if status['state'] != 'AWAKE' or not status.get('sd_reset_supported'):
+            raise ValueError('Wake the device and install the ESP SD reset update.')
+        expected = status.get('sd_log')
+        if expected in (None, 'ERROR'):
+            raise ValueError('The SD log is unavailable.')
+        card, total = map(int, expected.split(','))
+        if not 0 < card <= 0xFFFFFFFF or not 0 < total <= 4096:
+            raise ValueError('The SD log has no records to reset.')
+        with self.connect() as db:
+            db.execute('BEGIN')
+            cleared = db.execute('SELECT next_slot FROM sd_cleared WHERE sd_card = ?', (card,)).fetchone()
+            first = min(total, cleared[0]) if cleared else 0
+            synced = db.execute(
+                'SELECT COUNT(*) FROM readings WHERE sd_card = ? AND sd_slot >= ? AND sd_slot < ?',
+                (card, first, total),
+            ).fetchone()[0]
+            if synced != total - first:
+                raise ValueError('Wait for every SD reading to sync before resetting the log.')
+            replacement = card
+            while replacement == card or db.execute(
+                'SELECT 1 FROM readings WHERE sd_card = ? UNION ALL '
+                'SELECT 1 FROM sd_cleared WHERE sd_card = ? LIMIT 1',
+                (replacement, replacement),
+            ).fetchone():
+                replacement = secrets.randbelow(0xFFFFFFFF) + 1
 
-            # Each request is conditional on the exact old generation and slot count.
-            # If a new reading arrives first, the Arduino preserves the journal.
-            self.transport(
-                f'/sd-reset?expected={expected}&replacement={replacement}', 'POST',
-                {'X-Fumetrix-SD-Key': key},
-            )
-            try:
-                deadline = time.monotonic() + 4
-                while time.monotonic() < deadline:
-                    time.sleep(0.2)
-                    confirmed = parse_status(self.transport('/status'))
-                    journal = confirmed.get('sd_log')
-                    if journal and journal.startswith(str(replacement) + ','):
-                        return
-                    if journal == 'ERROR':
-                        raise ValueError('The SD card reported a write or read error. Saved online history was kept.')
-                raise ValueError('Reset was not confirmed. Check SD status before retrying.')
-            finally:
-                self.poll_requested.set()
+        # Each request is conditional on the exact old generation and slot count.
+        # If a new reading arrives first, the Arduino preserves the journal.
+        self.transport(
+            f'/sd-reset?expected={expected}&replacement={replacement}', 'POST',
+            {'X-Fumetrix-SD-Key': key},
+        )
+        try:
+            deadline = time.monotonic() + (10 if self.remote else 4)
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                confirmed = parse_status(self.transport('/status'))
+                journal = confirmed.get('sd_log')
+                if journal and journal.startswith(str(replacement) + ','):
+                    return
+                if journal == 'ERROR':
+                    raise ValueError('The SD card reported a write or read error. Saved online history was kept.')
+            raise ValueError('Reset was not confirmed. Check SD status before retrying.')
+        finally:
+            self.poll_requested.set()
+
+    def open_wifi_setup(self):
+        with self.control_lock:
+            snap = self.snapshot()
+            if not snap['connected'] or snap.get('link_delayed'):
+                raise ValueError('Wait for the ESP-01S to report online.')
+            if not snap.get('wifi_setup_supported'):
+                raise ValueError('Upload the ESP-01S firmware that supports Wi-Fi setup.')
+            if snap['command_pending']:
+                raise ValueError('Wait for the current device command to finish.')
+            path = '/wifi/open-setup'
+            if not self.remote:
+                token = json.loads(self.transport('/wifi-info')).get('token', '')
+                if not re.fullmatch(r'[0-9a-fA-F]{1,24}', token):
+                    raise ValueError('The ESP did not supply a Wi-Fi setup token.')
+                path += '?token=' + token
+            self.transport(path, 'POST')
 
     def command(self,action,value=None):
         if action not in ('sleep','wake','fan_on','fan_off','fan_speed','fan_override','mode_auto','mode_maintenance','oled_on','oled_off','buzzer','shutdown'):
@@ -406,10 +485,12 @@ class Bridge:
         speed_action=action=='fan_speed'
         if speed_action and (type(value) is not int or not 20 <= value <= 100):
             raise ValueError('Select a whole-number duty from 20 to 100.')
-        with self.io_lock:
+        with self.control_lock:
             with self.lock:
                 snap=self.snapshot();now=time.monotonic()
                 if not snap['connected']:raise ValueError('ESP is offline. No command sent.')
+                if snap.get('link_delayed'):
+                    raise ValueError('Waiting for a fresh ESP report. Try again once it checks in.')
                 if snap['command_pending'] or snap['state'] in ('SLEEP_PENDING','WAKING'):
                     raise ValueError('Wait for the previous command to finish.')
                 if buzzer_action and (snap['state'] != 'AWAKE' or not snap.get('buzzer_supported')):
@@ -441,7 +522,8 @@ class Bridge:
                 if speed_action and (snap['state']!='AWAKE' or snap.get('fan_duty') is None):
                     raise ValueError('Fan speed requires an awake Arduino and the PWM firmware.')
                 self.last_command=now
-                self.pending_until=now+6
+                self.awaiting_delivery=self.remote
+                self.pending_until=now+(24 if self.remote else 6)
                 self.pending_target=action.upper() if fan_action else ('SLEEPING' if sleep_action else 'AWAKE')
                 self.command_message='Sending '+action+' request…'
                 if buzzer_action:
@@ -454,10 +536,10 @@ class Bridge:
                     self.pending_target='FAN_SPEED:'+str(value)
                 elif override_action:
                     self.pending_target = 'FAN_OVERRIDE:' + value
-                elif fan_action:
+                elif fan_action and not self.remote:
                     self.data['fan_relay']='PENDING'
                     self.data['fan_rpm']=None
-                else:
+                elif not fan_action and not self.remote:
                     self.data['state']='SLEEP_PENDING' if sleep_action else 'WAKING'
                     self.data['temperature']=self.data['humidity']=None
                     self.data.update(pm1=None,pm25=None,pm10=None,pm_status='WAITING')
@@ -479,10 +561,20 @@ class Bridge:
                     path = '/fan/override?value=' + value
                 result=self.transport(path,'POST')
                 with self.lock:
+                    self.awaiting_delivery=False
                     self.command_message='Request sent. Waiting for Arduino acknowledgement…'
                 return result
+            except ValueError:
+                with self.lock:
+                    if self.remote:
+                        self.pending_target=None
+                        self.pending_until=0
+                        self.awaiting_delivery=False
+                        self.command_message='The ESP declined the command.'
+                raise
             except Exception:
                 with self.lock:
+                    self.awaiting_delivery=False
                     self.command_message='Delivery uncertain. Checking Arduino status; no command retry sent.'
                 raise
             finally:

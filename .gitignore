@@ -1,4 +1,5 @@
 /ESP01_UART_Wake/SdResetKey.h
+/ESP01_UART_Wake/RemoteEspSettings.h
 /Fumetrix_Website/data/
 .venv/
 __pycache__/
